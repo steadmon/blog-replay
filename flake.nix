@@ -18,8 +18,10 @@
           blog-replay = code.blog-replay;
           default = packages.blog-replay;
         };
-
-        defaultPackage = packages.blog-replay;
+        devShells.default = pkgs.mkShell {
+          nativeBuildInputs = with pkgs; [ rustc cargo pkg-config ];
+          buildInputs = [ pkgs.openssl ];
+        };
       }
     );
 }
