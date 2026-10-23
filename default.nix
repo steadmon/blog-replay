@@ -1,7 +1,8 @@
 { pkgs, naersk, ... }:
 let
-  naerskLib = pkgs.callPackage naersk {};
-in {
+  naerskLib = pkgs.callPackage naersk { };
+in
+{
   blog-replay = naerskLib.buildPackage {
     name = "blog-replay";
     src = ./.;

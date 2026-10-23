@@ -8,20 +8,29 @@
     naersk.inputs.nixpkgs.follows = "rust-overlay/nixpkgs";
   };
 
-  outputs = inputs: with inputs;
-    flake-utils.lib.eachDefaultSystem (system:
+  outputs =
+    inputs:
+    with inputs;
+    flake-utils.lib.eachDefaultSystem (
+      system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
         code = pkgs.callPackage ./. { inherit pkgs naersk; };
-      in rec {
+      in
+      rec {
         packages = {
           blog-replay = code.blog-replay;
           default = packages.blog-replay;
         };
         devShells.default = pkgs.mkShell {
-          nativeBuildInputs = with pkgs; [ rustc cargo pkg-config ];
+          nativeBuildInputs = with pkgs; [
+            rustc
+            cargo
+            pkg-config
+          ];
           buildInputs = [ pkgs.openssl ];
         };
+        formatter = pkgs.nixfmt-tree;
       }
     );
 }
