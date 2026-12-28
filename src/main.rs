@@ -8,7 +8,9 @@ use atom_syndication::{Entry, Generator};
 use chrono::Utc;
 use clap::clap_app;
 use sled::transaction::ConflictableTransactionError::Abort as SledTxAbort;
-use sled::transaction::{TransactionError, Transactional};
+use sled::transaction::{
+    ConflictableTransactionResult, TransactionError, Transactional, TransactionalTree,
+};
 
 mod blogger;
 mod common;
@@ -41,15 +43,7 @@ fn do_scrape(url: &str, config: &Config, gen: &Generator, db_path: &Path) -> Res
         let pb_iter = init_progress_bar(blog.size_hint().0.try_into().unwrap()).wrap_iter(blog);
         for entry in pb_iter {
             let entry = entry.map_err(SledTxAbort)?;
-            let serialized_entry = bincode::serialize(&entry).map_err(|e| SledTxAbort(e.into()))?;
-            entry_tree.insert(
-                entry
-                    .published
-                    .unwrap_or(entry.updated)
-                    .to_rfc3339()
-                    .as_str(),
-                serialized_entry,
-            )?;
+            store_entry(entry_tree, &entry)?;
         }
         Ok(())
     });
@@ -66,6 +60,27 @@ fn do_scrape(url: &str, config: &Config, gen: &Generator, db_path: &Path) -> Res
     // Generate this feed and tell us where it's located.
     generate_feed(config, &feed_data, gen, &db)?;
     println!("\nSUCCESS: replay located at {}.atom", feed_data.id);
+    Ok(())
+}
+
+fn store_entry(
+    tree: &TransactionalTree,
+    entry: &Entry,
+) -> ConflictableTransactionResult<(), anyhow::Error> {
+    let timestamp = entry.published.unwrap_or(entry.updated).to_rfc3339();
+    // Older queues used just the timestamp. Replace a pending copy of this
+    // post on re-scrape, but leave any other post at that time in the queue.
+    if let Some(bytes) = tree.get(&timestamp)? {
+        let old: Entry = bincode::deserialize(&bytes).map_err(|e| SledTxAbort(e.into()))?;
+        if old.id == entry.id {
+            tree.remove(timestamp.as_str())?;
+        }
+    }
+
+    // Keep pop_min() chronological and break ties with the stable Atom ID.
+    let key = format!("{timestamp}/{}", entry.id);
+    let serialized_entry = bincode::serialize(entry).map_err(|e| SledTxAbort(e.into()))?;
+    tree.insert(key.as_str(), serialized_entry)?;
     Ok(())
 }
 
@@ -194,5 +209,69 @@ fn main() -> Result<()> {
             do_ls(&db_path, sub_match.is_present("LONG"), &blogs)
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pop_entry(tree: &sled::Tree) -> Entry {
+        let (_, bytes) = tree.pop_min().unwrap().unwrap();
+        bincode::deserialize(&bytes).unwrap()
+    }
+
+    #[test]
+    fn replay_keeps_posts_with_the_same_publication_time() {
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let first = Entry {
+            id: "a".into(),
+            published: parse_datetime("2022-11-27T00:00:00Z"),
+            ..Entry::default()
+        };
+        let second = Entry {
+            id: "b".into(),
+            ..first.clone()
+        };
+        let later = Entry {
+            id: "0".into(),
+            published: parse_datetime("2022-11-28T00:00:00Z"),
+            ..Entry::default()
+        };
+        db.transaction(|tree| {
+            store_entry(tree, &later)?;
+            store_entry(tree, &second)?;
+            store_entry(tree, &first)
+        })
+        .unwrap();
+
+        assert_eq!(pop_entry(&db).id, first.id);
+        assert_eq!(pop_entry(&db).id, second.id);
+        assert_eq!(pop_entry(&db).id, later.id);
+        assert!(db.is_empty());
+    }
+
+    #[test]
+    fn rescraping_preserves_other_legacy_posts_with_the_same_fallback_time() {
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let mut original = Entry::default();
+        original.set_id("a");
+        let mut other = Entry::default();
+        other.set_id("b");
+        db.insert(
+            original.updated.to_rfc3339().as_str(),
+            bincode::serialize(&original).unwrap(),
+        )
+        .unwrap();
+
+        db.transaction(|tree| store_entry(tree, &other)).unwrap();
+        assert_eq!(db.len(), 2);
+
+        original.set_title("Revised");
+        db.transaction(|tree| store_entry(tree, &original)).unwrap();
+        db.transaction(|tree| store_entry(tree, &other)).unwrap();
+        assert_eq!(pop_entry(&db).title.value, "Revised");
+        assert_eq!(pop_entry(&db).id, other.id);
+        assert!(db.is_empty());
     }
 }
