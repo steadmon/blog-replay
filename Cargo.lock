@@ -78,6 +78,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sled",
+ "tempfile",
 ]
 
 [[package]]

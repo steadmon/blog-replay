@@ -41,3 +41,5 @@ To generate or update feeds for all scraped blogs, run:
 `blog-replay generate`
 
 This command takes the oldest entry out of each blog stored in the local database and adds it to the corresponding Atom file. This command should be scheduled through cron or systemd to run regularly.
+
+If a feed cannot be updated, the command continues with the other feeds. It reports the errors and exits with a nonzero status after attempting all feeds.
