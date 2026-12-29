@@ -108,12 +108,96 @@ fn generate_feed(
 fn do_generate(config: &Config, gen: &Generator, db_path: &Path) -> Result<()> {
     let db = sled::open(db_path)?;
     let meta_tree = db.open_tree("feed_metadata")?;
-    for (_, meta) in meta_tree.iter().flatten() {
-        let feed_data: FeedData = bincode::deserialize(&meta)?;
-        generate_feed(config, &feed_data, gen, &db)?;
+    let mut failures = Vec::new();
+    for item in meta_tree.iter() {
+        let (key, meta) = match item {
+            Ok(item) => item,
+            Err(err) => {
+                failures.push(format!("Could not read feed metadata: {err}"));
+                continue;
+            }
+        };
+        let result = bincode::deserialize::<FeedData>(&meta)
+            .context("Could not decode feed metadata")
+            .and_then(|feed_data| generate_feed(config, &feed_data, gen, &db));
+
+        if let Err(err) = result {
+            failures.push(format!("{}: {err:#}", String::from_utf8_lossy(&key)));
+        }
     }
 
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!("Feed generation errors:\n{}", failures.join("\n")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+
+    fn store_feed(db: &sled::Db, key: &str) -> Result<()> {
+        let feed_data = FeedData {
+            id: format!("https://example.test/{key}"),
+            key: key.into(),
+            title: key.into(),
+            url: format!("https://example.test/{key}"),
+        };
+        db.open_tree("feed_metadata")?
+            .insert(key, bincode::serialize(&feed_data)?)?;
+        let mut entry = Entry::default();
+        entry.set_id(format!("https://example.test/{key}/post"));
+        entry.set_title("A test post");
+        entry.set_updated(Utc::now());
+        db.open_tree(format!("entries_{key}"))?
+            .insert("2020-01-01T00:00:00+00:00", bincode::serialize(&entry)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn generate_reports_failed_feeds_and_keeps_updating_other_feeds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("db");
+        let gen = Generator::default();
+        let config = Config {
+            feed_path: dir.path().to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let db = sled::open(&db_path)?;
+        for key in ["01-good", "02-unreadable", "04-good"] {
+            store_feed(&db, key)?;
+        }
+        db.open_tree("feed_metadata")?
+            .insert("03-invalid-metadata", &[1])?;
+        db.flush()?;
+        drop(db);
+
+        let bad_file = dir.path().join("02-unreadable.atom");
+        let invalid_atom = "<broken";
+        std::fs::write(&bad_file, invalid_atom)?;
+
+        let failure = do_generate(&config, &gen, &db_path)
+            .unwrap_err()
+            .to_string();
+        assert!(failure.contains("02-unreadable"), "{failure}");
+        assert!(failure.contains("03-invalid-metadata"), "{failure}");
+        assert_eq!(std::fs::read_to_string(bad_file)?, invalid_atom);
+
+        for key in ["01-good", "04-good"] {
+            let file = File::open(dir.path().join(format!("{key}.atom")))?;
+            let feed = atom_syndication::Feed::read_from(BufReader::new(file))?;
+            assert_eq!(feed.entries.len(), 1, "{key}");
+        }
+        assert_eq!(
+            sled::open(&db_path)?
+                .open_tree("entries_02-unreadable")?
+                .len(),
+            1
+        );
+        Ok(())
+    }
 }
 
 fn do_ls(db_path: &Path, long: bool, blogs: &HashSet<&str>) -> Result<()> {
