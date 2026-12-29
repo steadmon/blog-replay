@@ -9,6 +9,8 @@ pub struct Config {
     pub feed_path: String,
     pub max_retries: usize,
     pub max_entries: Option<usize>,
+    #[serde(skip)]
+    pub no_text: bool,
 }
 
 impl Default for Config {
@@ -19,6 +21,7 @@ impl Default for Config {
             feed_path: "".to_string(),
             max_retries: 5,
             max_entries: None,
+            no_text: false,
         }
     }
 }

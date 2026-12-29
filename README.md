@@ -34,6 +34,10 @@ To scrape a blog's archive to local storage, run:
 
 This can be a slow operation, due to rate-limiting to avoid being blocked by Blogger's servers.
 
+By default, `scrape` keeps the full text of each post. To keep links to the original posts without storing their text, run `blog-replay scrape --no-text <URL>`.
+The scraper may still download the text, but omits it from the database and Atom feed for posts fetched in this run.
+Previously queued posts that are no longer available on the blog are left unchanged.
+
 ### Feed generation
 
 To generate or update feeds for all scraped blogs, run:
