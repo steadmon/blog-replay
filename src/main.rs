@@ -39,7 +39,7 @@ fn do_scrape(url: &str, config: &Config, gen: &Generator, db_path: &Path) -> Res
         meta_tree.insert(feed_data.key.as_str(), serialized_feed_data)?;
         let blog = dyn_clone::clone_box(&*blog);
         let pb_iter = init_progress_bar(blog.size_hint().0.try_into().unwrap()).wrap_iter(blog);
-        for entry in pb_iter {
+        for entry in entries_for_replay(pb_iter, config.no_text) {
             let entry = entry.map_err(SledTxAbort)?;
             let serialized_entry = bincode::serialize(&entry).map_err(|e| SledTxAbort(e.into()))?;
             entry_tree.insert(
@@ -145,6 +145,51 @@ fn do_ls(db_path: &Path, long: bool, blogs: &HashSet<&str>) -> Result<()> {
     Ok(())
 }
 
+fn entries_for_replay(
+    entries: impl Iterator<Item = Result<Entry>>,
+    no_text: bool,
+) -> impl Iterator<Item = Result<Entry>> {
+    entries.map(move |entry| {
+        let mut entry = entry?;
+        if no_text {
+            entry.content = None;
+        }
+        Ok(entry)
+    })
+}
+
+#[test]
+fn no_text_omits_only_the_body() -> Result<()> {
+    use atom_syndication::{ContentBuilder, EntryBuilder, LinkBuilder};
+
+    let post = EntryBuilder::default()
+        .id("https://example.org/feed/1")
+        .title("First post")
+        .published(parse_datetime("2024-03-10T12:34:56Z"))
+        .link(
+            LinkBuilder::default()
+                .href("https://example.org/post")
+                .build(),
+        )
+        .content(
+            ContentBuilder::default()
+                .value("Full text".to_owned())
+                .build(),
+        )
+        .build();
+    let mut link_only = post.clone();
+    link_only.content = None;
+    for no_text in [false, true] {
+        let entries = [Ok(post.clone()), Ok(link_only.clone())];
+        let replay =
+            entries_for_replay(entries.into_iter(), no_text).collect::<Result<Vec<_>>>()?;
+        let expected = if no_text { &link_only } else { &post };
+        assert_eq!(&replay[0], expected);
+        assert_eq!(replay[1], link_only);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let matches = clap_app!((PROG_NAME) =>
         (version: VERSION)
@@ -154,6 +199,7 @@ fn main() -> Result<()> {
         (@subcommand scrape =>
             (about: "loads a blog's archive into the local DB for later replay")
             (@arg URL: +required "URL of the blog to scrape")
+            (@arg NO_TEXT: --("no-text") "Omit post bodies from the database and Atom feed")
         )
         (@subcommand generate =>
             (about: "generates a feed for each blog in the local DB")
@@ -178,6 +224,10 @@ fn main() -> Result<()> {
 
     match matches.subcommand() {
         ("scrape", Some(sub_match)) => {
+            let config = Config {
+                no_text: sub_match.is_present("NO_TEXT"),
+                ..config
+            };
             let url_arg = sub_match.value_of("URL");
             do_scrape(
                 url_arg.ok_or(anyhow!("missing URL arg"))?,
