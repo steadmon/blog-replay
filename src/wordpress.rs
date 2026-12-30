@@ -148,7 +148,7 @@ impl<'a> InternalIter<'a> {
             retry_request(self.config, || self.query_once())?;
         self.expected_posts = num_posts;
         self.pending.extend(tmp_posts);
-        if self.api_page == num_api_pages {
+        if self.api_page >= num_api_pages {
             self.done = true;
         } else {
             self.api_page += 1;
