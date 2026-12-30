@@ -9,7 +9,7 @@ mod atom;
 mod blog;
 mod config;
 
-pub use atom::{read_or_create_feed, FeedData};
+pub use atom::{feed_from_metadata, read_or_create_feed, FeedData};
 pub use blog::*;
 pub use config::Config;
 

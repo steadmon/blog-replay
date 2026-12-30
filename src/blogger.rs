@@ -248,5 +248,6 @@ struct Post {
 #[serde(rename_all = "camelCase")]
 struct ListPostsResponse {
     next_page_token: Option<String>,
+    #[serde(default)]
     items: Vec<Post>,
 }
