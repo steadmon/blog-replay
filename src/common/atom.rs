@@ -27,7 +27,7 @@ pub fn read_or_create_feed<P: AsRef<Path>>(
     .with_context(|| format!("Failed to open feed at path {}", path.as_ref().display()))
 }
 
-fn feed_from_metadata(gen: &Generator, feed_data: FeedData) -> Feed {
+pub fn feed_from_metadata(gen: &Generator, feed_data: FeedData) -> Feed {
     FeedBuilder::default()
         .title(format!("{} ({})", feed_data.title, gen.value))
         .id(feed_data.id.clone())

@@ -36,7 +36,8 @@ fn do_scrape(url: &str, config: &Config, gen: &Generator, db_path: &Path) -> Res
     let meta_tree = db.open_tree("feed_metadata")?;
     let entry_tree = db.open_tree(format!("entries_{}", feed_data.key))?;
 
-    let tx_result = (&meta_tree, &entry_tree).transaction(|(meta_tree, entry_tree)| {
+    let trees = (&meta_tree, &entry_tree, &*db);
+    let tx_result = trees.transaction(|(meta_tree, entry_tree, state)| {
         let serialized_feed_data =
             bincode::serialize(&feed_data).map_err(|e| SledTxAbort(e.into()))?;
         meta_tree.insert(feed_data.key.as_str(), serialized_feed_data)?;
@@ -46,6 +47,8 @@ fn do_scrape(url: &str, config: &Config, gen: &Generator, db_path: &Path) -> Res
             let entry = entry.map_err(SledTxAbort)?;
             store_entry(entry_tree, &entry)?;
         }
+        // Start the generated feed over, so that we don't duplicate entries.
+        state.insert(restart_key(&feed_data).as_str(), &[])?;
         Ok(())
     });
 
@@ -55,13 +58,15 @@ fn do_scrape(url: &str, config: &Config, gen: &Generator, db_path: &Path) -> Res
         Err(e) => return Err(anyhow!(e)),
     }
 
-    // Remove the corresponding generated feed if present, so that we don't duplicate entries.
-    let _ = std::fs::remove_file(path_from_feed_data(config, &feed_data));
-
     // Generate this feed and tell us where it's located.
     generate_feed(config, &feed_data, gen, &db)?;
     println!("\nSUCCESS: replay located at {}.atom", feed_data.id);
     Ok(())
+}
+
+/// While this key is in the DB, the next feed we generate replaces any existing one.
+fn restart_key(feed_data: &FeedData) -> String {
+    format!("restart_{}", feed_data.key)
 }
 
 fn store_entry(
@@ -86,9 +91,14 @@ fn generate_feed(
     db: &sled::Db,
 ) -> Result<()> {
     let feed_path = path_from_feed_data(config, feed_data);
-    let mut feed = read_or_create_feed(&feed_path, gen, feed_data)?;
     let entry_tree = db.open_tree(format!("entries_{}", feed_data.key))?;
     if let Some((key, val)) = entry_tree.first()? {
+        let restart = restart_key(feed_data);
+        let mut feed = if db.contains_key(&restart)? {
+            feed_from_metadata(gen, feed_data.clone())
+        } else {
+            read_or_create_feed(&feed_path, gen, feed_data)?
+        };
         let mut entry: Entry = bincode::deserialize(&val)?;
         entry.set_updated(Utc::now());
         feed.entries.push(entry);
@@ -115,6 +125,7 @@ fn generate_feed(
             .with_context(|| format!("Failed to write {}", feed_path.display()))?;
         file.set_len(bytes.len() as u64)
             .with_context(|| format!("Failed to resize {}", feed_path.display()))?;
+        db.remove(restart)?;
         entry_tree.remove(key)?;
     }
 
@@ -308,6 +319,21 @@ mod tests {
         assert!(queue.is_empty());
         let feed = read_or_create_feed(path_from_feed_data(&config, &data), &gen, &data)?;
         assert_eq!(feed.entries.len(), 1);
+
+        // A restart replaces the feed once, and later entries are added to the new one.
+        store(
+            &queue,
+            &[
+                entry("blog/1", "2024-01-01T00:00:00Z"),
+                entry("blog/2", "2024-01-02T00:00:00Z"),
+            ],
+        );
+        db.insert(restart_key(&data).as_str(), &[])?;
+        for expected in [1, 2] {
+            generate_feed(&config, &data, &gen, &db)?;
+            let feed = read_or_create_feed(path_from_feed_data(&config, &data), &gen, &data)?;
+            assert_eq!(feed.entries.len(), expected);
+        }
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
