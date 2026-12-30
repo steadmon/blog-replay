@@ -1,6 +1,7 @@
 use std::collections::HashSet;
-use std::fs::{File, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
@@ -87,8 +88,7 @@ fn generate_feed(
     let feed_path = path_from_feed_data(config, feed_data);
     let mut feed = read_or_create_feed(&feed_path, gen, feed_data)?;
     let entry_tree = db.open_tree(format!("entries_{}", feed_data.key))?;
-    let item = entry_tree.pop_min()?;
-    if let Some((_, val)) = item {
+    if let Some((key, val)) = entry_tree.first()? {
         let mut entry: Entry = bincode::deserialize(&val)?;
         entry.set_updated(Utc::now());
         feed.entries.push(entry);
@@ -102,13 +102,20 @@ fn generate_feed(
         feed.set_updated(Utc::now());
         std::fs::create_dir_all(&config.feed_path)
             .with_context(|| format!("Failed to create feed directory {}", config.feed_path))?;
-        feed.write_to(
-            File::create(&feed_path)
-                .with_context(|| format!("Failed to create {}", feed_path.display()))?,
-        )
-        .with_context(|| format!("Failed to write {}", feed_path.display()))?;
-        std::fs::set_permissions(&feed_path, Permissions::from_mode(0o644))
-            .with_context(|| format!("Failed to set permissions on {}", feed_path.display()))?;
+        // Write through existing links and preserve the target's permissions.
+        let bytes = feed.write_to(Vec::new())?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o644)
+            .open(&feed_path)
+            .with_context(|| format!("Failed to open {}", feed_path.display()))?;
+        file.write_all(&bytes)
+            .with_context(|| format!("Failed to write {}", feed_path.display()))?;
+        file.set_len(bytes.len() as u64)
+            .with_context(|| format!("Failed to resize {}", feed_path.display()))?;
+        entry_tree.remove(key)?;
     }
 
     Ok(())
@@ -271,6 +278,37 @@ mod tests {
         // Changing `feed_url_base` must not duplicate entries either.
         store(&db, &[entry("new/blog/1", "2024-01-01T00:00:00Z")]);
         assert_eq!(queued_ids(&db), ["new/blog/1", "blog/2", "blog/3"]);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_feed_write_keeps_entry_for_retry() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("blog-replay-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let db = sled::Config::new().temporary(true).open()?;
+        let config = Config {
+            feed_path: dir.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        // Reading a missing feed succeeds, but writing requires its parent directory.
+        let data = FeedData {
+            key: "missing/blog".into(),
+            id: "https://example.org/blog".into(),
+            title: "Blog".into(),
+            url: "https://example.org".into(),
+        };
+        let gen = Generator::default();
+        let queue = db.open_tree("entries_missing/blog")?;
+        store(&queue, &[entry("blog/1", "2024-01-01T00:00:00Z")]);
+        assert!(generate_feed(&config, &data, &gen, &db).is_err());
+        assert_eq!(queue.len(), 1);
+
+        std::fs::create_dir(dir.join("missing"))?;
+        generate_feed(&config, &data, &gen, &db)?;
+        assert!(queue.is_empty());
+        let feed = read_or_create_feed(path_from_feed_data(&config, &data), &gen, &data)?;
+        assert_eq!(feed.entries.len(), 1);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }
