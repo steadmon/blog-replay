@@ -24,36 +24,76 @@ static PROG_NAME: &str = env!("CARGO_PKG_NAME");
 static VERSION: &str = env!("CARGO_PKG_VERSION");
 static USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
-fn do_scrape(url: &str, config: &Config, gen: &Generator, db_path: &Path) -> Result<()> {
+fn do_scrape(
+    url: &str,
+    config: &Config,
+    gen: &Generator,
+    db_path: &Path,
+    range: DateRange,
+) -> Result<()> {
     let db = sled::open(db_path)?;
     let client = reqwest::blocking::ClientBuilder::new()
         .user_agent(USER_AGENT)
         .build()?;
 
     let blog = common::get_blog(config, &client, url)?;
-    let feed_data = blog.feed_data();
+    let mut feed_data = blog.feed_data();
+    range.scope_feed(&mut feed_data);
 
     let meta_tree = db.open_tree("feed_metadata")?;
+    if range.bounded() {
+        let path = path_from_feed_data(config, &feed_data);
+        if let Some(saved) = meta_tree.get(&feed_data.key)? {
+            if path.try_exists()? && !db.contains_key(restart_key(&feed_data))? {
+                anyhow::ensure!(path.is_file(), "Not a feed file: {}", path.display());
+                println!("Replay already exists for {}", feed_data.key);
+                return Ok(());
+            }
+            // The initial write may have failed after the scrape committed.
+            let saved = bincode::deserialize(&saved)?;
+            generate_feed(config, &saved, gen, &db)?;
+            anyhow::ensure!(path.try_exists()?, "No queued entries for {}", saved.key);
+            println!("Restored replay at {}.atom", saved.id);
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !path.try_exists()?,
+            "Feed already exists at {}",
+            path.display()
+        );
+    }
     let entry_tree = db.open_tree(format!("entries_{}", feed_data.key))?;
 
     let trees = (&meta_tree, &entry_tree, &*db);
     let tx_result = trees.transaction(|(meta_tree, entry_tree, state)| {
-        let serialized_feed_data =
-            bincode::serialize(&feed_data).map_err(|e| SledTxAbort(e.into()))?;
-        meta_tree.insert(feed_data.key.as_str(), serialized_feed_data)?;
+        let mut matched = false;
         let blog = dyn_clone::clone_box(&*blog);
         let pb_iter = init_progress_bar(blog.size_hint().0.try_into().unwrap()).wrap_iter(blog);
         for entry in pb_iter {
             let entry = entry.map_err(SledTxAbort)?;
+            if !range.includes(entry.published) {
+                continue;
+            }
+            matched = true;
             store_entry(entry_tree, &entry)?;
         }
+        if range.bounded() && !matched {
+            return Ok(false);
+        }
+        let serialized_feed_data =
+            bincode::serialize(&feed_data).map_err(|e| SledTxAbort(e.into()))?;
+        meta_tree.insert(feed_data.key.as_str(), serialized_feed_data)?;
         // Start the generated feed over, so that we don't duplicate entries.
         state.insert(restart_key(&feed_data).as_str(), &[])?;
-        Ok(())
+        Ok(true)
     });
 
     match tx_result {
-        Ok(_) => {}
+        Ok(true) => {}
+        Ok(false) => {
+            println!("No entries published in the requested date range");
+            return Ok(());
+        }
         Err(TransactionError::Abort(e)) => return Err(e),
         Err(e) => return Err(anyhow!(e)),
     }
@@ -180,6 +220,8 @@ fn main() -> Result<()> {
         (@setting VersionlessSubcommands)
         (@subcommand scrape =>
             (about: "loads a blog's archive into the local DB for later replay")
+            (@arg START: --("start-date") [DATE] +takes_value "Include entries published on or after YYYY-MM-DD (UTC)")
+            (@arg END: --("end-date") [DATE] +takes_value "Include entries published on or before YYYY-MM-DD (UTC)")
             (@arg URL: +required "URL of the blog to scrape")
         )
         (@subcommand generate =>
@@ -193,6 +235,10 @@ fn main() -> Result<()> {
     )
     .get_matches();
 
+    let range = match matches.subcommand_matches("scrape") {
+        Some(args) => DateRange::parse(args.value_of("START"), args.value_of("END"))?,
+        None => DateRange::default(),
+    };
     let config: Config = confy::load(PROG_NAME)?;
     let proj_dirs = directories::ProjectDirs::from("", "", PROG_NAME)
         .ok_or(anyhow!("Can't determine project dirs"))?;
@@ -211,6 +257,7 @@ fn main() -> Result<()> {
                 &config,
                 &generator,
                 &db_path,
+                range,
             )
         }
         ("generate", Some(_)) => do_generate(&config, &generator, &db_path),

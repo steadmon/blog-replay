@@ -32,6 +32,28 @@ To scrape a blog's archive to local storage, run:
 
 `blog-replay scrape <URL>`
 
+Use `--start-date` or `--end-date` to select entries by publication date. Both
+bounds include the entire UTC day (`YYYY-MM-DD`). For example:
+
+```sh
+blog-replay scrape --start-date 2020-01-01 https://example.org
+blog-replay scrape --end-date 2020-12-31 https://example.org
+blog-replay scrape --start-date 2020-05-01 --end-date 2020-05-01 https://example.org
+```
+
+The last command selects a single day. Updates do not affect the selection.
+With either option, a publication timestamp that cannot be parsed excludes
+that entry. All three APIs must supply the timestamp as a string. A missing
+or null field can cause the entire request to fail.
+
+Each date range creates a separate snapshot, such as `example@2020-05-01_2020-05-01.atom`.
+An omitted bound leaves that side of the underscore empty. Repeating the same
+range preserves replay progress and does not add new entries. If the first write
+fails, fix the output directory and repeat the command or run `generate`.
+If nothing matches, no subscription is created. Omit both options to scrape
+the full archive as usual. A date range does not make scraping faster, since
+the whole archive is still fetched.
+
 This can be a slow operation, due to rate-limiting to avoid being blocked by Blogger's servers.
 
 ### Feed generation
