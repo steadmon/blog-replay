@@ -8,7 +8,9 @@ use atom_syndication::{Entry, Generator};
 use chrono::Utc;
 use clap::clap_app;
 use sled::transaction::ConflictableTransactionError::Abort as SledTxAbort;
-use sled::transaction::{TransactionError, Transactional};
+use sled::transaction::{
+    ConflictableTransactionResult, TransactionError, Transactional, TransactionalTree,
+};
 
 mod blogger;
 mod common;
@@ -41,15 +43,7 @@ fn do_scrape(url: &str, config: &Config, gen: &Generator, db_path: &Path) -> Res
         let pb_iter = init_progress_bar(blog.size_hint().0.try_into().unwrap()).wrap_iter(blog);
         for entry in pb_iter {
             let entry = entry.map_err(SledTxAbort)?;
-            let serialized_entry = bincode::serialize(&entry).map_err(|e| SledTxAbort(e.into()))?;
-            entry_tree.insert(
-                entry
-                    .published
-                    .unwrap_or(entry.updated)
-                    .to_rfc3339()
-                    .as_str(),
-                serialized_entry,
-            )?;
+            store_entry(entry_tree, &entry)?;
         }
         Ok(())
     });
@@ -66,6 +60,21 @@ fn do_scrape(url: &str, config: &Config, gen: &Generator, db_path: &Path) -> Res
     // Generate this feed and tell us where it's located.
     generate_feed(config, &feed_data, gen, &db)?;
     println!("\nSUCCESS: replay located at {}.atom", feed_data.id);
+    Ok(())
+}
+
+fn store_entry(
+    entry_tree: &TransactionalTree,
+    entry: &Entry,
+) -> ConflictableTransactionResult<(), anyhow::Error> {
+    let serialized_entry = bincode::serialize(entry).map_err(|e| SledTxAbort(e.into()))?;
+    let timestamp = entry.published.unwrap_or(entry.updated).to_rfc3339();
+    // Distinct posts can share a timestamp, so add the blog's own post ID. Leave out the rest of
+    // the entry ID, since it changes with `feed_url_base`.
+    let post_id = entry.id.rsplit('/').next().unwrap_or_default();
+    entry_tree.insert(format!("{timestamp}/{post_id}").as_str(), serialized_entry)?;
+    // Older versions used only the timestamp as the key. Don't queue the same post twice.
+    entry_tree.remove(timestamp.as_str())?;
     Ok(())
 }
 
@@ -194,5 +203,74 @@ fn main() -> Result<()> {
             do_ls(&db_path, sub_match.is_present("LONG"), &blogs)
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, timestamp: &str) -> Entry {
+        Entry {
+            id: id.into(),
+            published: parse_datetime(timestamp),
+            ..Entry::default()
+        }
+    }
+
+    fn store(tree: &sled::Tree, entries: &[Entry]) {
+        tree.transaction(|tree| entries.iter().try_for_each(|e| store_entry(tree, e)))
+            .unwrap();
+    }
+
+    fn queued_ids(tree: &sled::Tree) -> Vec<String> {
+        tree.iter()
+            .values()
+            .map(|val| bincode::deserialize::<Entry>(&val.unwrap()).unwrap().id)
+            .collect()
+    }
+
+    #[test]
+    fn posts_sharing_a_timestamp_are_all_kept() -> Result<()> {
+        let db = sled::Config::new().temporary(true).open()?;
+        store(
+            &db,
+            &[
+                entry("blog/3", "2024-01-02T00:00:00Z"),
+                entry("blog/1", "2024-01-01T00:00:00Z"),
+                entry("blog/2", "2024-01-01T00:00:00Z"),
+                entry("blog/4", "invalid"),
+                entry("blog/5", "invalid"),
+            ],
+        );
+        assert_eq!(
+            queued_ids(&db),
+            ["blog/4", "blog/5", "blog/1", "blog/2", "blog/3"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rescrape_replaces_entries_with_old_keys() -> Result<()> {
+        let db = sled::Config::new().temporary(true).open()?;
+        let old = [
+            entry("blog/1", "2024-01-01T00:00:00Z"),
+            entry("blog/3", "2024-01-02T00:00:00Z"),
+        ];
+        for e in &old {
+            let key = e.published.unwrap().to_rfc3339();
+            db.insert(key.as_str(), bincode::serialize(e)?)?;
+        }
+
+        // Entries that the new scrape doesn't return stay queued, in order.
+        let first = entry("blog/1", "2024-01-01T00:00:00Z");
+        let second = entry("blog/2", "2024-01-01T00:00:00Z");
+        store(&db, &[first, second]);
+        assert_eq!(queued_ids(&db), ["blog/1", "blog/2", "blog/3"]);
+
+        // Changing `feed_url_base` must not duplicate entries either.
+        store(&db, &[entry("new/blog/1", "2024-01-01T00:00:00Z")]);
+        assert_eq!(queued_ids(&db), ["new/blog/1", "blog/2", "blog/3"]);
+        Ok(())
     }
 }
